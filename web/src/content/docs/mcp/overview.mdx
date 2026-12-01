@@ -1,13 +1,13 @@
 ---
 title: MCP Overview
-description: 24 Model Context Protocol tools over stdio.
+description: 26 Model Context Protocol tools over stdio.
 ---
 
 Transport is handled over `stdio` via `dist/mcp.js`. Security controls include `allowedHosts` SSRF guard and origin filtering.
 
 | Tool | Parameters | Description |
 | :--- | :--- | :--- |
-| `browser_open` | `url`, `headless`, `device`, `browser`, `storageState`, `replayHar`, `networkProfile`, `recordTrace` | Launch browser session and extract initial ARIA tree |
+| `browser_open` | `url`, `headless`, `device`, `browser`, `storageState`, `replayHar`, `networkProfile`, `recordTrace`, `recordVideo`, `recordHar`, `sessionId` | Launch browser session and extract initial ARIA tree |
 | `browser_act` | `action`, `ref`, `value`, `filePaths`, `screenshotName` | Interaction execution with hierarchical self-healing |
 | `browser_fill_form` | `formRef`, `mode` ('valid'/'fuzz'), `overrides` | Smart form auto-fill and security fuzzing engine |
 | `browser_generate_scenario` | `name` | Auto-generates replayable YAML test scenario |
@@ -17,7 +17,7 @@ Transport is handled over `stdio` via `dist/mcp.js`. Security controls include `
 | `browser_switch_tab` | `tabIndex` | Multi-tab and OAuth popup window switching |
 | `browser_save_auth` | `path` | Persist authentication storageState (cookies and localStorage) |
 | `browser_audit_a11y` | `sessionId` | axe-core automated WCAG 2.1 AA compliance audit |
-| `browser_crawl` | `url`, `maxDepth`, `maxPages` | Deep crawling, broken link verification, and form discovery |
+| `browser_crawl` | `url`, `maxDepth`, `maxPages`, `storageState` | Deep crawling, broken link verification, and form discovery |
 | `browser_screenshot` | `name`, `fullPage`, `compareBaseline`, `threshold` | Capture screenshot with pixelmatch visual regression |
 | `browser_live_screenshot` | `fullPage` | Live base64 screenshot capture for real-time dashboards |
 | `browser_report` | `title`, `outputPath` | Markdown test report generation with YAML frontmatter |

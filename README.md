@@ -126,7 +126,7 @@ node dist/cli.js init -a antigravity opencode claude cursor windsurf
 
 ## 🛠️ Model Context Protocol (MCP) Tools
 
-When connected via MCP, your AI coding agent gains access to **10 specialized enterprise-grade tools**:
+When connected via MCP, your AI coding agent gains access to **26 specialized enterprise-grade tools**:
 
 ```text
 ┌─────────────────────────────────────────────────────────────────────────────┐
@@ -135,26 +135,39 @@ When connected via MCP, your AI coding agent gains access to **10 specialized en
                                        │
     ┌───────────────────┬──────────────┴───────┬───────────────────┐
     ▼                   ▼                      ▼                   ▼
-browser_open       browser_act            browser_inspect     browser_switch_tab
-(Launch & scan)   (Click, fill, upload)  (State & telemetry)  (Multi-tab/popups)
-    │                   │                      │                   │
-    ▼                   ▼                      ▼                   ▼
-browser_save_auth  browser_audit_a11y     browser_crawl       browser_report
-(Save login state) (WCAG 2.1 AA audit)   (Sitemap & 404s)    (Export .md summary)
+Browser & Act      Assertions & Perf      Crawl & A11y        Telemetry & Reports
+(open, act,        (assert, assert_perf,  (crawl, audit_a11y, (console_logs,
+ fill_form, tabs)   wait_for, extract)     screenshot, mock)   network_logs, md/html/junit)
 ```
 
 | Tool Name | Key Parameters | Description |
 | :--- | :--- | :--- |
-| `browser_open` | `url` *(required)*, `headless?`, `device?`, `storageState?`, `networkProfile?`, `recordTrace?` | Opens the target URL in Chromium, applies device presets, loads auth states, and returns initial ARIA state. |
-| `browser_act` | `action` *(click, fill, hover, press, select, scroll, upload, download, switch_tab, screenshot)*, `ref?`, `value?`, `filePaths?` | Executes an interaction on a referenced element with retry logic, file I/O, or download interception. |
-| `browser_inspect` | _(none)_ | Refreshes and returns the active page state, interactive refs, and captured runtime errors. |
-| `browser_switch_tab` | `tabIndex?` | Switches active browser focus between multiple tabs or OAuth popups, or lists all open tabs. |
-| `browser_save_auth` | `path?` | Saves active browser session cookies and localStorage to JSON for re-use in future tests. |
-| `browser_audit_a11y` | _(none)_ | Runs an automated WCAG 2.1 AA accessibility audit via `axe-core` and returns findings. |
-| `browser_crawl` | `url` *(required)*, `maxDepth?`, `maxPages?` | Autonomously explores all internal routes, maps sitemap hierarchy, and identifies 404 broken links. |
-| `browser_screenshot` | `name?`, `fullPage?` | Manually captures a visual screenshot and saves it to `./artifacts/`. |
-| `browser_report` | `title?`, `outputPath?` | Compiles test execution history, telemetry, and screenshots into a structured `.md` report. |
-| `browser_close` | _(none)_ | Safely terminates the browser session and frees all system memory. |
+| `browser_open` | `url` *(required)*, `headless?`, `device?`, `browser?`, `storageState?`, `replayHar?`, `networkProfile?`, `recordTrace?`, `recordVideo?`, `recordHar?`, `sessionId?` | Opens the target URL in Chromium/Firefox/WebKit, applies device presets, loads auth states, and returns initial ARIA state. |
+| `browser_act` | `action` *(click, fill, hover, press, select, scroll, upload, download, switch_tab, screenshot)*, `ref?`, `value?`, `filePaths?`, `screenshotName?`, `sessionId?` | Executes an interaction on a referenced element with retry logic, full-spectrum self-healing, or file I/O. |
+| `browser_fill_form` | `formRef?`, `mode?` *('valid' \| 'fuzz')*, `overrides?`, `sessionId?` | Smart form auto-filler and security fuzzer (optionally scoped to `formRef`). |
+| `browser_assert` | `kind` *(visible, hidden, exists, text, value, contains, enabled, disabled, checked, count)*, `ref?`, `expected?`, `operator?`, `sessionId?` | Asserts live DOM state and records `ASSERTION_FAILURE` issues on mismatch. |
+| `browser_assert_perf` | `metric` *(fcp, load, ttfb, domContentLoaded, dcl)*, `thresholdMs`, `operator?`, `sessionId?` | Enforces Web Vitals performance budgets. |
+| `browser_inspect` | `sessionId?` | Refreshes and returns the active page state, interactive refs, and captured runtime errors. |
+| `browser_console_logs` | `limit?`, `type?` *('all' \| 'error' \| 'warning' \| 'info' \| 'log')*, `sessionId?` | Queries recent browser console logs on demand. |
+| `browser_network_logs` | `limit?`, `failedOnly?`, `sessionId?` | Queries recent HTTP requests, status codes, and latencies. |
+| `browser_switch_tab` | `tabIndex?`, `sessionId?` | Switches active browser focus between multiple tabs or OAuth popups, or lists all open tabs. |
+| `browser_save_auth` | `path?`, `sessionId?` | Saves active browser session cookies and localStorage to JSON for re-use in future tests. |
+| `browser_mock` | `urlPattern`, `status?`, `body?`, `contentType?`, `sessionId?` | Mocks network routes to simulate error states (e.g. 401/500) without backend changes. |
+| `browser_mock_reset` | `urlPattern?`, `sessionId?` | Clears all mocked routes or a specific URL pattern. |
+| `browser_audit_a11y` | `sessionId?` | Runs an automated WCAG 2.1 AA accessibility audit via `axe-core` and returns findings. |
+| `browser_crawl` | `url` *(required)*, `maxDepth?`, `maxPages?`, `storageState?` | Autonomously explores internal routes, maps sitemap hierarchy, and identifies broken 4xx/5xx links. |
+| `browser_screenshot` | `name?`, `fullPage?`, `compareBaseline?`, `threshold?`, `sessionId?` | Captures a visual screenshot and optionally runs `pixelmatch` visual regression diffing. |
+| `browser_live_screenshot` | `fullPage?`, `sessionId?` | Returns a live base64 PNG screenshot for dashboards without writing to disk. |
+| `browser_report` | `title?`, `outputPath?`, `sessionId?` | Compiles test execution history, telemetry, and screenshots into a structured `.md` report. |
+| `browser_report_junit` | `outputPath?`, `sessionId?` | Generates a JUnit XML report for CI/CD systems. |
+| `browser_report_html` | `outputPath?`, `sessionId?` | Generates a self-contained styled HTML test report. |
+| `browser_generate_scenario` | `name?`, `sessionId?` | Exports the active session's actions into a replayable YAML scenario file. |
+| `browser_run_scenario` | `path` | Replays a YAML test scenario with data-driven concurrency, hooks, and semantic selectors. |
+| `browser_sessions` | _(none)_ | Lists all active isolated multi-sessions. |
+| `browser_health` | _(none)_ | Reports browser engine status, version, open pages, and artifact disk usage. |
+| `browser_wait_for` | `ref`, `state?`, `timeoutMs?`, `sessionId?` | Waits deterministically for an element to become visible, hidden, attached, or detached. |
+| `browser_extract` | `ref`, `attribute?` *('text' \| 'value' \| 'html' \| 'href')*, `sessionId?` | Extracts element text, value, HTML, or href for chaining. |
+| `browser_close` | `sessionId?` | Safely terminates the browser session and frees all system memory. |
 
 ---
 
@@ -163,20 +176,38 @@ browser_save_auth  browser_audit_a11y     browser_crawl       browser_report
 You can also run automated browser tests directly from your terminal:
 
 ```bash
-# 1. Quick inspection of interactive elements on any page (with optional device preset)
+# 1. Diagnose Node.js, Playwright browser engine & agent integrations
+node dist/cli.js doctor
+
+# 2. Quick inspection of interactive elements on any page (with optional device preset)
 node dist/cli.js open http://localhost:3000 -d "iPhone 15"
 
-# 2. Run automated health check & compile a Markdown report with Playwright trace
-node dist/cli.js test http://localhost:3000 --title "Homepage Smoke Test" --trace
+# 3. Run automated health check & compile Markdown/HTML/JUnit reports with Playwright trace
+node dist/cli.js test http://localhost:3000 --title "Homepage Smoke Test" --trace --html --junit
 
-# 3. Autonomously crawl internal website routes & build sitemap
+# 4. Autonomously crawl internal website routes & build sitemap
 node dist/cli.js crawl http://localhost:3000 --depth 3 --pages 20
 
-# 4. Start local interactive web dashboard
-node dist/cli.js ui --port 3100
+# 5. Auto-generate, record, or run replayable YAML scenarios
+node dist/cli.js generate http://localhost:3000 -o scenarios/smoke.yaml
+node dist/cli.js record http://localhost:3000 -o scenarios/recorded.yaml
+node dist/cli.js run scenarios/smoke.yaml
 
-# 5. Start the MCP Server over stdio manually
+# 6. Interactive QA REPL shell
+node dist/cli.js repl
+
+# 7. Start local interactive web dashboard (defaults to 127.0.0.1:3100)
+node dist/cli.js ui --port 3100 --host 127.0.0.1
+
+# 8. Clean temporary artifacts & test reports
+node dist/cli.js clean
+
+# 9. Start the MCP Server over stdio manually
 node dist/cli.js serve-mcp
+
+# 10. Configure or uninstall AI agent integrations
+node dist/cli.js init
+node dist/cli.js uninstall
 ```
 
 

@@ -13,7 +13,8 @@ description: ai-test commands.
 | `ai-test crawl <url>` | Authenticated sitemap BFS + deep form discovery |
 | `ai-test run <yaml>` | Scenario YAML runner (data-driven + hooks) |
 | `ai-test record <url>` | Record user interactions to YAML |
-| `ai-test ui` | Web Dashboard on :3100 with live SSE feed + search/filter |
+| `ai-test ui` | Web Dashboard on `127.0.0.1:3100` (`--host`, `--port`) with live SSE feed + search/filter |
+| `ai-test clean` | Purge temporary screenshots, traces, videos, and reports from `./artifacts/` and `./test-reports/` |
 | `ai-test serve-mcp` | Run Model Context Protocol (MCP) stdio server |
 | `ai-test init / uninstall` | Multi-agent configuration setup & removal |
 

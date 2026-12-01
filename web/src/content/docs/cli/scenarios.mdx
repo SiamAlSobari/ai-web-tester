@@ -9,6 +9,7 @@ Features:
 - **Smart Form Auto-Fill**: `fill_form: { mode: 'valid' | 'fuzz' }` step directly in YAML.
 - **Data-driven Rows**: `data:` array with variable interpolation `{{var}}` + faker helpers `{{faker.email|uuid|int:1-100|name}}`.
 - **Network Mocks**: `mock`/`mockReset` via `routeMock`.
+- **Semantic & CSS Selector Targets**: Use numeric `ref` OR stable selectors (`#email`, `[data-testid=submit-btn]`, `button:Sign In`) in `click`, `fill`, `hover`, `select`, `assert`, `waitFor`, `extract`, and `fill_form`.
 - **Chaining & Extraction**: `waitFor`, `extract`, `assert`, and `request`.
 
 Run via CLI:
