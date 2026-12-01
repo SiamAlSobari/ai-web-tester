@@ -5,6 +5,7 @@ import { subscribe } from '../../../shared/events/live-bus.js';
 
 export interface DashboardServerOptions {
   port?: number;
+  host?: string;
   reportsDir?: string;
   artifactsDir?: string;
 }
@@ -14,7 +15,7 @@ export class DashboardServer {
 
   constructor(private readonly options?: DashboardServerOptions) {}
 
-  async start(port = 3100): Promise<{ server: http.Server; url: string }> {
+  async start(port = 3100, host = this.options?.host ?? '127.0.0.1'): Promise<{ server: http.Server; url: string }> {
     const reportsDir = this.options?.reportsDir || path.resolve(process.cwd(), 'test-reports');
     const artifactsDir = this.options?.artifactsDir || path.resolve(process.cwd(), 'artifacts');
 
@@ -25,8 +26,12 @@ export class DashboardServer {
       const parsedUrl = new URL(req.url || '/', 'http://localhost');
       const pathname = parsedUrl.pathname;
 
-      // Enable CORS for flexibility
-      res.setHeader('Access-Control-Allow-Origin', '*');
+      // Restrict CORS to localhost origins only
+      const origin = req.headers.origin;
+      if (origin && /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(origin)) {
+        res.setHeader('Access-Control-Allow-Origin', origin);
+        res.setHeader('Vary', 'Origin');
+      }
       res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS');
 
       if (req.method === 'OPTIONS') {
@@ -35,7 +40,7 @@ export class DashboardServer {
         return;
       }
 
-      // Feature #12: SSE live event stream
+      // SSE live event stream
       if (pathname === '/api/events') {
         res.writeHead(200, {
           'Content-Type': 'text/event-stream',
@@ -53,11 +58,10 @@ export class DashboardServer {
       // API: List test reports (paginated)
       if (pathname === '/api/reports') {
         try {
-          const page = parseInt(parsedUrl.searchParams.get('page') ?? '1', 10);
-          const limit = Math.min(parseInt(parsedUrl.searchParams.get('limit') ?? '20', 10), 50);
+          const page = Math.max(1, parseInt(parsedUrl.searchParams.get('page') ?? '1', 10) || 1);
+          const limit = Math.min(Math.max(1, parseInt(parsedUrl.searchParams.get('limit') ?? '20', 10) || 20), 50);
           const allFiles = await fs.readdir(reportsDir);
           const mdFiles = allFiles.filter((f) => f.endsWith('.md') || f.endsWith('.html') || f.endsWith('.xml'));
-          // Sort by mtime desc without reading all
           const withStat = await Promise.all(mdFiles.map(async (f) => ({ f, stat: await fs.stat(path.join(reportsDir, f)).catch(() => null) })));
           withStat.sort((a, b) => (b.stat?.mtime.getTime() ?? 0) - (a.stat?.mtime.getTime() ?? 0));
           const total = withStat.length;
@@ -75,30 +79,60 @@ export class DashboardServer {
         }
         return;
       }
+
       // API: single report full content
       if (pathname.startsWith('/api/report/')) {
         const fname = decodeURIComponent(pathname.replace('/api/report/', ''));
         if (fname.includes('..') || fname.includes('/') || fname.includes('\\')) {
-          res.writeHead(400, { 'Content-Type': 'text/plain' }); res.end('Invalid filename'); return;
+          res.writeHead(400, { 'Content-Type': 'text/plain' });
+          res.end('Invalid filename');
+          return;
         }
         try {
           const content = await fs.readFile(path.join(reportsDir, fname), 'utf-8');
-          res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' }); res.end(content);
-        } catch { res.writeHead(404, { 'Content-Type': 'text/plain' }); res.end('Not found'); }
+          res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
+          res.end(content);
+        } catch {
+          res.writeHead(404, { 'Content-Type': 'text/plain' });
+          res.end('Not found');
+        }
         return;
       }
 
-      // Serve Artifacts (images, diffs, downloads) — path traversal guard
+      // Serve Artifacts (images, diffs, downloads) — path traversal guard with path.relative
       if (pathname.startsWith('/artifacts/')) {
-        const relPath = pathname.replace('/artifacts/', '');
-        if (relPath.includes('..')) { res.writeHead(400, { 'Content-Type': 'text/plain' }); res.end('Invalid path'); return; }
-        const targetPath = path.join(artifactsDir, relPath);
-        const resolved = path.resolve(targetPath);
-        if (!resolved.startsWith(path.resolve(artifactsDir))) { res.writeHead(403, { 'Content-Type': 'text/plain' }); res.end('Forbidden'); return; }
+        let relPath: string;
         try {
-          const fileBuf = await fs.readFile(targetPath);
-          const ext = path.extname(targetPath).toLowerCase();
-          const contentType = ext === '.png' ? 'image/png' : ext === '.jpg' || ext === '.jpeg' ? 'image/jpeg' : 'application/octet-stream';
+          relPath = decodeURIComponent(pathname.replace('/artifacts/', ''));
+        } catch {
+          res.writeHead(400, { 'Content-Type': 'text/plain' });
+          res.end('Invalid path encoding');
+          return;
+        }
+        const rootAbs = path.resolve(artifactsDir);
+        const resolved = path.resolve(rootAbs, relPath);
+        const relCheck = path.relative(rootAbs, resolved);
+        if (!relCheck || relCheck.startsWith('..') || path.isAbsolute(relCheck)) {
+          res.writeHead(403, { 'Content-Type': 'text/plain' });
+          res.end('Forbidden');
+          return;
+        }
+        try {
+          const fileBuf = await fs.readFile(resolved);
+          const ext = path.extname(resolved).toLowerCase();
+          const mimeMap: Record<string, string> = {
+            '.png': 'image/png',
+            '.jpg': 'image/jpeg',
+            '.jpeg': 'image/jpeg',
+            '.webp': 'image/webp',
+            '.gif': 'image/gif',
+            '.svg': 'image/svg+xml',
+            '.webm': 'video/webm',
+            '.mp4': 'video/mp4',
+            '.json': 'application/json; charset=utf-8',
+            '.zip': 'application/zip',
+          };
+          const contentType = mimeMap[ext] ?? 'application/octet-stream';
           res.writeHead(200, { 'Content-Type': contentType });
           res.end(fileBuf);
         } catch {
@@ -120,12 +154,13 @@ export class DashboardServer {
     });
 
     await new Promise<void>((resolve, reject) => {
-      this.server!.listen(port, '0.0.0.0', () => resolve());
+      this.server!.listen(port, host, () => resolve());
       this.server!.on('error', reject);
     });
 
     const actualPort = (this.server.address() as { port: number }).port;
-    const url = `http://localhost:${actualPort}`;
+    const displayHost = host === '0.0.0.0' ? 'localhost' : host;
+    const url = `http://${displayHost}:${actualPort}`;
     return { server: this.server, url };
   }
 
@@ -158,6 +193,7 @@ export class DashboardServer {
       --cyan: #38bdf8;
       --success: #4ade80;
       --danger: #f87171;
+      --warning: #fbbf24;
     }
     * { box-sizing: border-box; margin: 0; padding: 0; }
     body { background: var(--bg); color: var(--text); padding: 24px; font-family: 'IBM Plex Sans', -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
@@ -180,6 +216,7 @@ export class DashboardServer {
     .report-meta { font-size: 11px; color: var(--text-muted); font-family: 'JetBrains Mono', monospace; }
     .badge { display: inline-block; padding: 2px 8px; border-radius: 9999px; font-size: 10px; font-weight: 600; font-family: 'JetBrains Mono', monospace; margin-bottom: 6px; text-transform: uppercase; letter-spacing: 0.05em; }
     .badge-passed { background: rgba(34, 197, 94, 0.15); color: var(--success); border: 1px solid rgba(34, 197, 94, 0.3); }
+    .badge-warning { background: rgba(251, 191, 36, 0.15); color: var(--warning); border: 1px solid rgba(251, 191, 36, 0.3); }
     .badge-failed { background: rgba(239, 68, 68, 0.15); color: var(--danger); border: 1px solid rgba(239, 68, 68, 0.3); }
     .viewer { background: #020617; border: 1px solid var(--border); border-radius: 10px; padding: 24px; height: 620px; overflow-y: auto; white-space: pre-wrap; font-family: 'JetBrains Mono', monospace; font-size: 12.5px; line-height: 1.6; color: #e2e8f0; }
   </style>
@@ -221,6 +258,7 @@ export class DashboardServer {
       <select id="status-filter" onchange="renderList()" style="background: var(--card-bg); border: 1px solid var(--border); border-radius: 8px; padding: 10px 14px; color: #f8fafc; font-family: 'JetBrains Mono', monospace; font-size: 13px;">
         <option value="ALL">All Reports</option>
         <option value="PASSED">Passed Only</option>
+        <option value="WARNING">Warning Only</option>
         <option value="FAILED">Failed Only</option>
       </select>
     </div>
@@ -237,6 +275,16 @@ export class DashboardServer {
 
   <script>
     let reportsData = [];
+
+    function escHtml(s) {
+      return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+    }
+
+    function detectStatus(content) {
+      if (content.includes('status: "PASSED"') || content.includes('[PASS]')) return 'PASSED';
+      if (content.includes('status: "WARNING"')) return 'WARNING';
+      return 'FAILED';
+    }
 
     async function loadReports() {
       try {
@@ -255,7 +303,8 @@ export class DashboardServer {
       let passed = 0;
       let failed = 0;
       reportsData.forEach(r => {
-        if (r.content.includes('status: "PASSED"') || r.content.includes('[PASS]')) {
+        const st = detectStatus(r.content);
+        if (st === 'PASSED') {
           passed++;
         } else {
           failed++;
@@ -274,9 +323,8 @@ export class DashboardServer {
       const statusFilter = document.getElementById('status-filter')?.value || 'ALL';
 
       const filtered = reportsData.filter(r => {
-        const isPassed = r.content.includes('status: "PASSED"') || r.content.includes('[PASS]');
-        if (statusFilter === 'PASSED' && !isPassed) return false;
-        if (statusFilter === 'FAILED' && isPassed) return false;
+        const st = detectStatus(r.content);
+        if (statusFilter !== 'ALL' && st !== statusFilter) return false;
         if (query && !r.filename.toLowerCase().includes(query) && !r.content.toLowerCase().includes(query)) return false;
         return true;
       });
@@ -286,14 +334,13 @@ export class DashboardServer {
         return;
       }
       listEl.innerHTML = filtered.map((r, idx) => {
-        const isPassed = r.content.includes('status: "PASSED"') || r.content.includes('[PASS]');
-        const badgeClass = isPassed ? 'badge-passed' : 'badge-failed';
-        const badgeText = isPassed ? 'PASSED' : 'FAILED';
+        const st = detectStatus(r.content);
+        const badgeClass = st === 'PASSED' ? 'badge-passed' : st === 'WARNING' ? 'badge-warning' : 'badge-failed';
         return \`
-          <div class="report-item" onclick="viewFilteredReport('\${r.filename}')">
-            <span class="badge \${badgeClass}">\${badgeText}</span>
-            <div class="report-title">\${r.filename}</div>
-            <div class="report-meta">\${new Date(r.modifiedAt).toLocaleString()}</div>
+          <div class="report-item" data-filename="\${encodeURIComponent(r.filename)}" onclick="viewFilteredReport(decodeURIComponent(this.dataset.filename))">
+            <span class="badge \${badgeClass}">\${st}</span>
+            <div class="report-title">\${escHtml(r.filename)}</div>
+            <div class="report-meta">\${escHtml(new Date(r.modifiedAt).toLocaleString())}</div>
           </div>
         \`;
       }).join('');
@@ -302,12 +349,22 @@ export class DashboardServer {
       }
     }
 
-    function viewFilteredReport(filename) {
-      const items = document.querySelectorAll('.report-item');
+    async function viewFilteredReport(filename) {
       const report = reportsData.find(r => r.filename === filename);
-      if (report) {
-        document.getElementById('report-viewer').innerText = report.content;
+      if (!report) return;
+      const viewer = document.getElementById('report-viewer');
+      if (report.fullLength > report.content.length) {
+        try {
+          const res = await fetch('/api/report/' + encodeURIComponent(filename));
+          if (res.ok) {
+            const fullText = await res.text();
+            report.content = fullText;
+            viewer.innerText = fullText;
+            return;
+          }
+        } catch {}
       }
+      viewer.innerText = report.content;
     }
 
     // Connect SSE live event stream

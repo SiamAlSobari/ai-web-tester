@@ -10,7 +10,7 @@ import { DashboardServer } from '../ui/dashboard-server.js';
 import { runMcpServer } from '../mcp/server.js';
 import { AgentInstaller, SupportedAgent } from './installer.js';
 import { setLogLevel } from '../../../shared/logger/logger.js';
-import type { SecurityConfig } from '../../../shared/config/security.js';
+import { assertUrlAllowed, type SecurityConfig } from '../../../shared/config/security.js';
 
 const program = new Command();
 
@@ -310,6 +310,12 @@ program
         } else if (cmd === 'inspect') {
           const res = await manager.inspect();
           console.log(res.llmContext);
+        } else if (cmd === 'assert' && arg1 && parts[2]) {
+          const kind = arg1 as never;
+          const refNum = parseInt(parts[2], 10);
+          const expected = parts.slice(3).join(' ') || undefined;
+          const res = await manager.assert({ kind, ref: Number.isNaN(refNum) ? undefined : refNum, expected });
+          console.log(`${res.result.passed ? '✅' : '❌'} ${res.result.message}`);
         } else if (cmd === 'report') {
           const res = await manager.generateReport();
           console.log(`📄 Report saved: ${res.filepath}`);
@@ -324,13 +330,206 @@ program
   });
 
 program
+  .command('crawl <url>')
+  .description('Autonomously crawl internal website routes & build sitemap report')
+  .option('-d, --depth <number>', 'Maximum crawl depth', '3')
+  .option('-p, --pages <number>', 'Maximum pages to visit', '20')
+  .option('-s, --storage-state <path>', 'Load auth storageState JSON')
+  .option('-o, --output <path>', 'Output Markdown report path')
+  .option('--allowed-hosts <hosts>', 'Comma-separated allowed hosts (SSRF guard)')
+  .action(async (url: string, options: { depth: string; pages: string; storageState?: string; output?: string; allowedHosts?: string }) => {
+    const securityConfig = parseAllowedHosts(options.allowedHosts);
+    const driver = new PlaywrightDriver();
+    const telemetry = new PlaywrightTelemetryObserver();
+    try {
+      assertUrlAllowed(url, securityConfig);
+      const maxDepth = parseInt(options.depth, 10) || 3;
+      const maxPages = parseInt(options.pages, 10) || 20;
+      console.log(`🕷️  Crawling ${url} (maxDepth=${maxDepth}, maxPages=${maxPages})...`);
+      const crawler = new SitemapCrawler(driver, telemetry);
+      const result = await crawler.crawl(url, {
+        maxDepth,
+        maxPages,
+        storageState: options.storageState,
+        securityConfig,
+      });
+      const markdown = crawler.toMarkdownReport(result);
+      const fsMod = await import('node:fs/promises');
+      const pathMod = await import('node:path');
+      const outPath = options.output
+        ? pathMod.resolve(options.output)
+        : pathMod.resolve(process.cwd(), 'test-reports', `crawl-${Date.now()}.md`);
+      await fsMod.mkdir(pathMod.dirname(outPath), { recursive: true });
+      await fsMod.writeFile(outPath, markdown, 'utf-8');
+      console.log(`✅ Crawl complete! Visited ${result.totalVisited} pages, found ${result.brokenLinks.length} broken link(s).`);
+      console.log(`📄 Sitemap Report: ${outPath}`);
+    } catch (err: unknown) {
+      console.error('❌ Crawl failed:', err instanceof Error ? err.message : String(err));
+      process.exit(1);
+    } finally {
+      telemetry.detach();
+      await driver.close().catch(() => {});
+    }
+  });
+
+program
+  .command('run <yaml>')
+  .description('Run a YAML test scenario file (supports data-driven rows & hooks)')
+  .option('--allowed-hosts <hosts>', 'Comma-separated allowed hosts (SSRF guard)')
+  .option('--github-summary', 'Write summary to GITHUB_STEP_SUMMARY if present', false)
+  .action(async (yamlPath: string, options: { allowedHosts?: string; githubSummary?: boolean }) => {
+    const manager = buildManager();
+    manager.setSecurityConfig(parseAllowedHosts(options.allowedHosts));
+    try {
+      const runner = new ScenarioRunner(manager);
+      console.log(`▶️  Running scenario: ${yamlPath}...`);
+      const result = await runner.runFromYaml(yamlPath);
+      console.log(`${result.passed ? '✅ PASSED' : '❌ FAILED'}: ${result.name} (${result.stepsExecuted} steps)`);
+      if (result.reportPath) console.log(`📄 Report: ${result.reportPath}`);
+      if (result.failures.length > 0) {
+        for (const f of result.failures) console.error(`  ❌ ${f}`);
+      }
+      if (options.githubSummary && process.env.GITHUB_STEP_SUMMARY) {
+        const fsMod = await import('node:fs/promises');
+        const summary = `## ${result.passed ? '✅' : '❌'} Scenario: ${result.name}\n- Steps: ${result.stepsExecuted}\n- Failures: ${result.failures.length === 0 ? 'None' : result.failures.join('; ')}\n`;
+        await fsMod.appendFile(process.env.GITHUB_STEP_SUMMARY, summary, 'utf-8');
+      }
+      if (!result.passed) process.exitCode = 1;
+    } catch (err: unknown) {
+      console.error('❌ Scenario run failed:', err instanceof Error ? err.message : String(err));
+      process.exitCode = 1;
+    } finally {
+      await manager.closeAll().catch(() => {});
+    }
+  });
+
+program
+  .command('record <url>')
+  .description('Record interactive browser actions into a replayable YAML scenario')
+  .option('-o, --output <path>', 'Output YAML scenario path', 'scenarios/recorded-scenario.yaml')
+  .option('-d, --device <device>', 'Mobile device preset')
+  .option('-s, --storage-state <path>', 'Load auth storageState JSON')
+  .option('--allowed-hosts <hosts>', 'Comma-separated allowed hosts (SSRF guard)')
+  .action(async (url: string, options: { output: string; device?: string; storageState?: string; allowedHosts?: string }) => {
+    const manager = buildManager();
+    manager.setSecurityConfig(parseAllowedHosts(options.allowedHosts));
+    const steps: Array<Record<string, unknown>> = [{ navigate: url }];
+    try {
+      console.log(`⏺️  Launching recorder at ${url}...`);
+      await manager.startSession({
+        url,
+        headless: false,
+        device: options.device,
+        storageState: options.storageState,
+      });
+
+      const page = manager.getDriver().getRawPage?.() as {
+        exposeBinding: (name: string, fn: (_src: unknown, step: Record<string, unknown>) => void) => Promise<void>;
+        context: () => { addInitScript: (fn: () => void) => Promise<void> };
+        evaluate: (fn: () => void) => Promise<void>;
+        on: (ev: string, cb: () => void) => void;
+      } | null;
+
+      if (page) {
+        await page.exposeBinding('__aiRecordStep', (_source, step: Record<string, unknown>) => {
+          steps.push(step);
+        });
+
+        const attachRecorderScript = () => {
+          if ((window as unknown as { __aiRecorderAttached?: boolean }).__aiRecorderAttached) return;
+          (window as unknown as { __aiRecorderAttached?: boolean }).__aiRecorderAttached = true;
+
+          const getSelector = (el: HTMLElement): string => {
+            const testId = el.getAttribute('data-testid') || el.getAttribute('data-test') || el.getAttribute('data-cy');
+            if (testId) return `[data-testid="${testId}"]`;
+            if (el.id) return `#${el.id}`;
+            const name = el.getAttribute('name');
+            if (name) return `[name="${name}"]`;
+            const role = el.getAttribute('role') || el.tagName.toLowerCase();
+            const label = (el.getAttribute('aria-label') || el.innerText || '').trim().slice(0, 40);
+            return label ? `${role}:${label}` : el.tagName.toLowerCase();
+          };
+
+          document.addEventListener(
+            'click',
+            (e) => {
+              const target = e.target as HTMLElement | null;
+              if (!target) return;
+              const tag = target.tagName.toLowerCase();
+              if (tag === 'input' || tag === 'textarea' || tag === 'select') return;
+              const clickable = (target.closest('button, a, [role="button"], [onclick]') as HTMLElement | null) ?? target;
+              const rec = (window as unknown as { __aiRecordStep?: (s: Record<string, unknown>) => void }).__aiRecordStep;
+              rec?.({ click: getSelector(clickable) });
+            },
+            true
+          );
+
+          document.addEventListener(
+            'change',
+            (e) => {
+              const target = e.target as HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement | null;
+              if (!target) return;
+              const tag = target.tagName.toLowerCase();
+              const sel = getSelector(target);
+              const rec = (window as unknown as { __aiRecordStep?: (s: Record<string, unknown>) => void }).__aiRecordStep;
+              if (tag === 'select') {
+                rec?.({ select: { ref: sel, value: target.value } });
+              } else if (tag === 'input' || tag === 'textarea') {
+                rec?.({ fill: { ref: sel, value: target.value } });
+              }
+            },
+            true
+          );
+        };
+
+        await page.context().addInitScript(attachRecorderScript);
+        await page.evaluate(attachRecorderScript);
+
+        console.log('Interact with the browser window. Press ENTER in this terminal (or close the browser) to save YAML...');
+        await new Promise<void>((resolve) => {
+          let done = false;
+          const finish = () => {
+            if (done) return;
+            done = true;
+            process.stdin.pause();
+            resolve();
+          };
+          page.on('close', finish);
+          process.stdin.resume();
+          process.stdin.once('data', finish);
+        });
+      }
+
+      const yamlMod = await import('js-yaml');
+      const fsMod = await import('node:fs/promises');
+      const pathMod = await import('node:path');
+      const yamlStr = yamlMod.dump({
+        name: `Recorded Scenario (${url})`,
+        baseUrl: url,
+        headless: true,
+        steps,
+      });
+      const outPath = pathMod.resolve(options.output);
+      await fsMod.mkdir(pathMod.dirname(outPath), { recursive: true });
+      await fsMod.writeFile(outPath, yamlStr, 'utf-8');
+      console.log(`✅ Recorded ${steps.length} step(s) to: ${outPath}`);
+    } catch (err: unknown) {
+      console.error('❌ Record failed:', err instanceof Error ? err.message : String(err));
+      process.exitCode = 1;
+    } finally {
+      await manager.closeAll().catch(() => {});
+    }
+  });
+
+program
   .command('ui')
   .description('Start local web UI dashboard with live SSE feed')
   .option('-p, --port <port>', 'Port number', '3100')
-  .action(async (options: { port: string }) => {
+  .option('--host <host>', 'Host interface to bind', '127.0.0.1')
+  .action(async (options: { port: string; host: string }) => {
     const port = parseInt(options.port, 10);
     const dashboard = new DashboardServer();
-    const { url } = await dashboard.start(port);
+    const { url } = await dashboard.start(port, options.host);
     console.log(`\n🌐 Dashboard: \x1b[36m${url}\x1b[0m`);
     console.log(`Press Ctrl+C to stop.\n`);
   });

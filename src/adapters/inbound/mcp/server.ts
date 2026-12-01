@@ -9,7 +9,7 @@ import { SitemapCrawler } from '../../../application/crawler/sitemap-crawler.js'
 import { ScenarioRunner } from '../../../application/scenario-runner/scenario-runner.js';
 import { A11yAuditor } from '../../outbound/a11y/a11y-auditor.js';
 import { publishLiveEvent } from '../../../shared/events/live-bus.js';
-import { assertUrlAllowed, type SecurityConfig } from '../../../shared/config/security.js';
+import type { SecurityConfig } from '../../../shared/config/security.js';
 
 export function createMcpServer(sessionManager?: SessionManager, securityConfig?: SecurityConfig): McpServer {
   const manager = sessionManager ?? new SessionManager(new PlaywrightDriver(), new PlaywrightTelemetryObserver(), new MarkdownReporter());
@@ -31,21 +31,29 @@ export function createMcpServer(sessionManager?: SessionManager, securityConfig?
       width: z.number().optional().default(1280),
       height: z.number().optional().default(720),
       device: z.string().optional(),
+      browser: z.enum(['chromium', 'firefox', 'webkit']).optional().default('chromium'),
       storageState: z.string().optional(),
+      replayHar: z.string().optional(),
       networkProfile: z.enum(['None', 'Fast 3G', 'Slow 3G', 'Offline']).optional().default('None'),
       recordTrace: z.boolean().optional().default(false),
+      recordVideo: z.boolean().optional().default(false),
+      recordHar: z.boolean().optional().default(false),
       sessionId: z.string().optional().describe('Custom session id for multi-session parallel testing'),
     },
-    async ({ url, headless, width, height, device, storageState, networkProfile, recordTrace, sessionId }) => {
+    async ({ url, headless, width, height, device, browser, storageState, replayHar, networkProfile, recordTrace, recordVideo, recordHar, sessionId }) => {
       try {
         const { sessionId: sid, state } = await manager.startSession({
           url,
           headless,
           viewport: { width, height },
           device,
+          browser,
           storageState,
+          replayHar,
           networkProfile,
           recordTrace,
+          recordVideo: recordVideo ? {} : undefined,
+          recordHar: recordHar ? {} : undefined,
           sessionId,
         });
         return { content: [{ type: 'text', text: `✅ Opened ${url} [session: ${sid}]\n\n${state.toLLMContext()}` }] };
@@ -252,17 +260,27 @@ export function createMcpServer(sessionManager?: SessionManager, securityConfig?
       url: z.string().url(),
       maxDepth: z.number().optional().default(3),
       maxPages: z.number().optional().default(20),
+      storageState: z.string().optional().describe('Optional auth storageState JSON path for authenticated crawling'),
     },
-    async ({ url, maxDepth, maxPages }) => {
+    async ({ url, maxDepth, maxPages, storageState }) => {
+      const crawlDriver = new PlaywrightDriver();
+      const crawlTelemetry = new PlaywrightTelemetryObserver();
       try {
-        const crawlDriver = new PlaywrightDriver();
-        const crawler = new SitemapCrawler(crawlDriver, manager.getTelemetry());
-        const result = await crawler.crawl(url, { maxDepth, maxPages });
+        manager.enforceAllowed(url);
+        const crawler = new SitemapCrawler(crawlDriver, crawlTelemetry);
+        const result = await crawler.crawl(url, {
+          maxDepth,
+          maxPages,
+          storageState,
+          securityConfig: manager.getSecurityConfig(),
+        });
         const markdown = crawler.toMarkdownReport(result);
-        await crawlDriver.close();
         return { content: [{ type: 'text', text: markdown }] };
       } catch (err: unknown) {
         return { isError: true, content: [{ type: 'text', text: `❌ Crawl failed: ${err instanceof Error ? err.message : String(err)}` }] };
+      } finally {
+        crawlTelemetry.detach();
+        await crawlDriver.close().catch(() => {});
       }
     }
   );
@@ -295,7 +313,7 @@ export function createMcpServer(sessionManager?: SessionManager, securityConfig?
 
   server.tool(
     'browser_report_junit',
-    'Feature #11: Generates JUnit XML report for CI/CD (GitHub Actions annotations).',
+    'Generates JUnit XML report for CI/CD (GitHub Actions annotations).',
     {
       outputPath: z.string().optional(),
       sessionId: z.string().optional(),
@@ -303,8 +321,7 @@ export function createMcpServer(sessionManager?: SessionManager, securityConfig?
     async ({ outputPath, sessionId }) => {
       try {
         const junit = new JUnitReporter();
-        const result = await manager.generateReport({ outputPath }, sessionId);
-        const { filepath } = await junit.generate(result.report, outputPath ?? undefined);
+        const { filepath } = await manager.generateReportWith(junit, { outputPath }, sessionId);
         return { content: [{ type: 'text', text: `🧪 JUnit report: ${filepath}` }] };
       } catch (err: unknown) {
         return { isError: true, content: [{ type: 'text', text: `❌ ${err instanceof Error ? err.message : String(err)}` }] };
@@ -314,7 +331,7 @@ export function createMcpServer(sessionManager?: SessionManager, securityConfig?
 
   server.tool(
     'browser_report_html',
-    'Feature #11: Generates interactive HTML report.',
+    'Generates interactive HTML report.',
     {
       outputPath: z.string().optional(),
       sessionId: z.string().optional(),
@@ -322,8 +339,7 @@ export function createMcpServer(sessionManager?: SessionManager, securityConfig?
     async ({ outputPath, sessionId }) => {
       try {
         const html = new HtmlReporter();
-        const result = await manager.generateReport({ outputPath }, sessionId);
-        const { filepath } = await html.generate(result.report, outputPath ?? undefined);
+        const { filepath } = await manager.generateReportWith(html, { outputPath }, sessionId);
         return { content: [{ type: 'text', text: `🌐 HTML report: ${filepath}` }] };
       } catch (err: unknown) {
         return { isError: true, content: [{ type: 'text', text: `❌ ${err instanceof Error ? err.message : String(err)}` }] };
