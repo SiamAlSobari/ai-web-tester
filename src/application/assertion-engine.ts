@@ -66,46 +66,48 @@ export class AssertionEngine {
         return { passed: ok, message: ok ? `Element [ref=${ref}] exists.` : `Element [ref=${ref}] does not exist.`, actual: ok ? 'exists' : 'absent' };
       }
 
-      const page = this.driver.getRawPage?.() as unknown;
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const loc = (this.driver as any)['getLocator']?.(ref) ?? null;
-      if (!loc) {
+      if (!this.driver.checkAssertionState) {
+        return { passed: false, message: `Locator for [ref=${ref}] not found.`, actual: 'absent' };
+      }
+
+      const stateRes = await this.driver.checkAssertionState(ref, kind, timeoutMs);
+      if (!stateRes.found) {
         return { passed: false, message: `Locator for [ref=${ref}] not found.`, actual: 'absent' };
       }
 
       switch (kind) {
         case 'visible': {
-          const isVis = await loc.isVisible({ timeout: timeoutMs }).catch(() => false);
+          const isVis = stateRes.visible ?? false;
           return { passed: isVis, message: isVis ? `[ref=${ref}] is visible.` : `[ref=${ref}] is NOT visible.`, actual: String(isVis) };
         }
         case 'hidden': {
-          const isVis = await loc.isVisible({ timeout: timeoutMs }).catch(() => false);
+          const isVis = stateRes.visible ?? false;
           return { passed: !isVis, message: !isVis ? `[ref=${ref}] is hidden.` : `[ref=${ref}] is visible (expected hidden).`, actual: String(isVis) };
         }
         case 'enabled': {
-          const disabled = await loc.isDisabled({ timeout: timeoutMs }).catch(() => elRef?.disabled ?? false);
+          const disabled = stateRes.disabled ?? elRef?.disabled ?? false;
           return { passed: !disabled, message: !disabled ? `[ref=${ref}] is enabled.` : `[ref=${ref}] is disabled.`, actual: String(!disabled) };
         }
         case 'disabled': {
-          const disabled = await loc.isDisabled({ timeout: timeoutMs }).catch(() => elRef?.disabled ?? false);
+          const disabled = stateRes.disabled ?? elRef?.disabled ?? false;
           return { passed: disabled, message: disabled ? `[ref=${ref}] is disabled.` : `[ref=${ref}] is enabled (expected disabled).`, actual: String(disabled) };
         }
         case 'checked': {
-          const checked = await loc.isChecked({ timeout: timeoutMs }).catch(() => elRef?.checked ?? false);
+          const checked = stateRes.checked ?? elRef?.checked ?? false;
           return { passed: checked, message: checked ? `[ref=${ref}] is checked.` : `[ref=${ref}] is not checked.`, actual: String(checked) };
         }
         case 'text': {
-          const actual = ((await loc.innerText({ timeout: timeoutMs })) ?? '').trim();
+          const actual = stateRes.text ?? '';
           const ok = this.compare(actual, String(expected ?? ''), operator);
           return { passed: ok, message: ok ? `[ref=${ref}] text "${actual}" ${operator} "${expected}".` : `[ref=${ref}] text "${actual}" does NOT ${operator} "${expected}".`, actual };
         }
         case 'contains': {
-          const actual = ((await loc.innerText({ timeout: timeoutMs })) ?? '').trim();
+          const actual = stateRes.text ?? '';
           const ok = this.compare(actual, String(expected ?? ''), 'contains');
           return { passed: ok, message: ok ? `[ref=${ref}] contains "${expected}".` : `[ref=${ref}] "${actual}" does NOT contain "${expected}".`, actual };
         }
         case 'value': {
-          const actual = (await loc.inputValue({ timeout: timeoutMs })) ?? '';
+          const actual = stateRes.value ?? '';
           const ok = this.compare(actual, String(expected ?? ''), operator);
           return { passed: ok, message: ok ? `[ref=${ref}] value "${actual}" ${operator} "${expected}".` : `[ref=${ref}] value "${actual}" does NOT ${operator} "${expected}".`, actual };
         }

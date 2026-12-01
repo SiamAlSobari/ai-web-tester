@@ -1,7 +1,6 @@
 import { IBrowserDriver } from '../../domain/interfaces/browser-driver.interface.js';
 import { ITelemetryObserver } from '../../domain/interfaces/telemetry-observer.interface.js';
 import { CrawlNode, BrokenLink, CrawlResult } from '../../domain/entities/crawler.entity.js';
-import { PlaywrightDriver } from '../../adapters/outbound/playwright/playwright-driver.js';
 
 export interface CrawlOptions {
   maxDepth?: number;
@@ -71,41 +70,39 @@ export class SitemapCrawler {
       visited.add(cleanUrl);
 
       try {
-        await this.driver.navigate(cleanUrl, timeoutMs);
+        let statusCode = 200;
+        if (this.driver.navigateAndCaptureStatus) {
+          statusCode = await this.driver.navigateAndCaptureStatus(cleanUrl, timeoutMs);
+        } else {
+          await this.driver.navigate(cleanUrl, timeoutMs);
+          statusCode = await this.resolveStatus(cleanUrl).catch(() => 200);
+        }
 
         let title = '';
         let pageLinks: string[] = [];
         let formsCount = 0;
         let formsDetail: import('../../domain/entities/crawler.entity.js').CrawlFormInfo[] | undefined;
-        let statusCode = 200;
 
-        // Feature #6: Use interface method for crawl data (decoupled from Playwright)
         const crawlData = await this.driver.getCrawlData?.().catch(() => undefined);
         if (crawlData) {
           title = crawlData.title;
           pageLinks = crawlData.hrefs;
           formsCount = crawlData.forms;
           formsDetail = crawlData.formsDetail;
-        } else if (this.driver instanceof PlaywrightDriver) {
-          // Fallback for drivers that don't implement getCrawlData
-          const page = (this.driver as unknown as { getPage?: () => unknown }).getPage?.() as { title: () => Promise<string>; evaluate: (fn: () => unknown) => Promise<{ hrefs: string[]; forms: number }> } | null;
-          if (page) {
-            title = await page.title().catch(() => '');
-            const pageData = await page.evaluate(() => {
-              const anchors = Array.from(document.querySelectorAll<HTMLAnchorElement>('a[href]'));
-              const hrefs = anchors.map((a) => a.href).filter((h) => h.startsWith('http'));
-              const forms = document.querySelectorAll('form').length;
-              return { hrefs, forms };
-            }).catch(() => ({ hrefs: [], forms: 0 }));
-            pageLinks = pageData.hrefs;
-            formsCount = pageData.forms;
-          }
         }
 
-        // Feature #6: Capture real HTTP status via response, not hardcoded 200
-        const rawPage = this.driver.getRawPage?.() as { url: () => string } | undefined;
-        const finalUrl = rawPage?.url?.() ?? cleanUrl;
-        statusCode = await this.resolveStatus(finalUrl).catch(() => 200);
+        if (statusCode === 200) {
+          const telemetryStatus = await this.resolveStatus(cleanUrl).catch(() => 200);
+          if (telemetryStatus >= 400) statusCode = telemetryStatus;
+        }
+
+        if (statusCode >= 400) {
+          brokenLinks.push({
+            url: cleanUrl,
+            status: statusCode,
+            foundOn: current.parentUrl || rootUrl,
+          });
+        }
 
         const node: CrawlNode = {
           url: cleanUrl,

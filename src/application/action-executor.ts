@@ -7,6 +7,7 @@ import { AssertionEngine } from './assertion-engine.js';
 import { Session } from '../domain/entities/session.entity.js';
 import { Action, ActionType } from '../domain/entities/action.entity.js';
 import { PageState } from '../domain/entities/page-state.entity.js';
+import { ElementRef } from '../domain/value-objects/element-ref.vo.js';
 
 export interface ExecuteActionParams {
   type: ActionType;
@@ -14,6 +15,7 @@ export interface ExecuteActionParams {
   value?: string;
   filePaths?: string[];
   screenshotName?: string;
+  overrides?: Record<string, string>;
 }
 
 export interface ExecuteActionResult {
@@ -25,8 +27,8 @@ export interface ExecuteActionResult {
 export class ActionExecutor {
   constructor(
     private readonly driver: IBrowserDriver,
-    private readonly telemetry: ITelemetryObserver,
-    private readonly stateExtractor: StateExtractor,
+    private readonly telemetry?: ITelemetryObserver,
+    private readonly stateExtractor?: StateExtractor,
     private readonly assertionEngine?: AssertionEngine
   ) {}
 
@@ -46,7 +48,7 @@ export class ActionExecutor {
     const initialTimestamp = new Date().toISOString();
 
     try {
-      await this.performActionWithRetry(params);
+      await this.performActionWithRetry(params, action, targetElement);
       action.complete();
     } catch (err: unknown) {
       const errorMsg = err instanceof Error ? err.message : String(err);
@@ -54,12 +56,12 @@ export class ActionExecutor {
     }
 
     // Capture telemetry issues occurred during this action
-    const newIssues = this.telemetry.getRecentIssues(initialTimestamp);
+    const newIssues = this.telemetry?.getRecentIssues(initialTimestamp) ?? [];
     for (const issue of newIssues) {
       session.recordIssue(issue);
     }
 
-    // Automatic screenshot + optional auto trace on error/issue (#8)
+    // Automatic screenshot + optional auto trace on error/issue
     if (action.status === 'FAILED' || newIssues.length > 0) {
       try {
         const artifactDir = path.resolve(process.cwd(), 'artifacts');
@@ -82,7 +84,17 @@ export class ActionExecutor {
     }
 
     // Extract fresh state after action
-    const newState = await this.stateExtractor.extractCurrentState();
+    const newState = this.stateExtractor
+      ? await this.stateExtractor.extractCurrentState()
+      : new PageState({
+          url: this.driver.getUrl(),
+          title: await this.driver.getTitle().catch(() => ''),
+          elements: new Map(),
+          ariaTreeSummary: '',
+          issues: this.telemetry?.getIssues() ?? [],
+          timestamp: new Date().toISOString(),
+          viewport: this.driver.getViewport?.() ?? { width: 1280, height: 720 },
+        });
     session.updateState(newState);
 
     const llmSummary = this.buildActionSummary(action, newState);
@@ -93,7 +105,12 @@ export class ActionExecutor {
     };
   }
 
-  private async performActionWithRetry(params: ExecuteActionParams, maxRetries = 2): Promise<void> {
+  private async performActionWithRetry(
+    params: ExecuteActionParams,
+    action: Action,
+    targetElement?: ElementRef,
+    maxRetries = 2
+  ): Promise<void> {
     let lastError: unknown;
 
     for (let attempt = 0; attempt <= maxRetries; attempt++) {
@@ -105,32 +122,53 @@ export class ActionExecutor {
             return;
           case 'click':
             if (params.ref === undefined) throw new Error('Ref ID required for click action');
-            await this.selfHealing(() => this.driver.click(params.ref!), params.ref, 'click');
+            await this.selfHealing(() => this.driver.click(params.ref!), params.ref, 'click', undefined, undefined, targetElement);
             return;
           case 'fill':
             if (params.ref === undefined) throw new Error('Ref ID required for fill action');
-            await this.selfHealing(() => this.driver.fill(params.ref!, params.value ?? ''), params.ref, 'fill');
+            await this.selfHealing(
+              () => this.driver.fill(params.ref!, params.value ?? ''),
+              params.ref,
+              'fill',
+              params.value ?? '',
+              undefined,
+              targetElement
+            );
             return;
           case 'hover':
             if (params.ref === undefined) throw new Error('Ref ID required for hover action');
-            await this.selfHealing(() => this.driver.hover(params.ref!), params.ref, 'hover');
+            await this.selfHealing(() => this.driver.hover(params.ref!), params.ref, 'hover', undefined, undefined, targetElement);
             return;
           case 'press':
             if (!params.value) throw new Error('Key name required for press action');
             if (params.ref !== undefined) {
-              await this.selfHealing(() => this.driver.press(params.value!), params.ref, 'press', params.value);
+              await this.selfHealing(() => this.driver.press(params.value!), params.ref, 'press', params.value, undefined, targetElement);
             } else {
               await this.driver.press(params.value);
             }
             return;
           case 'select':
             if (params.ref === undefined) throw new Error('Ref ID required for select action');
-            await this.selfHealing(() => this.driver.selectOption(params.ref!, params.value ?? ''), params.ref, 'select', params.value);
+            await this.selfHealing(
+              () => this.driver.selectOption(params.ref!, params.value ?? ''),
+              params.ref,
+              'select',
+              params.value,
+              undefined,
+              targetElement
+            );
             return;
           case 'fill_form':
             if (this.driver.fillForm) {
-              const res = await this.driver.fillForm({ formRef: params.ref, mode: params.value === 'fuzz' ? 'fuzz' : 'valid' });
-              params.value = JSON.stringify(res.filledFields);
+              const mode = params.value === 'fuzz' ? 'fuzz' : 'valid';
+              const res = await this.driver.fillForm({
+                formRef: params.ref,
+                mode,
+                overrides: params.overrides,
+              });
+              const serialized = JSON.stringify(res.filledFields);
+              params.value = serialized;
+              action.setValue(serialized);
             }
             return;
           case 'scroll':
@@ -139,7 +177,14 @@ export class ActionExecutor {
           case 'upload':
             if (params.ref === undefined) throw new Error('Ref ID required for upload action');
             if (!params.filePaths || params.filePaths.length === 0) throw new Error('filePaths required for upload action');
-            await this.selfHealing(() => this.driver.uploadFile(params.ref!, params.filePaths!), params.ref, 'upload', undefined, params.filePaths);
+            await this.selfHealing(
+              () => this.driver.uploadFile(params.ref!, params.filePaths!),
+              params.ref,
+              'upload',
+              undefined,
+              params.filePaths,
+              targetElement
+            );
             return;
           case 'download':
             if (params.ref === undefined) throw new Error('Ref ID required for download trigger');
@@ -174,66 +219,31 @@ export class ActionExecutor {
   }
 
   /**
-   * Feature #9: Full-Spectrum Self-Healing Locator Engine.
-   * On failure, fall back to rich selector hierarchy (data-testid, id, name, text, aria-label)
-   * across all action types (click, fill, select, hover, upload).
+   * Full-Spectrum Self-Healing Locator Engine.
+   * On failure, falls back to rich selector hierarchy (data-testid, id, name, text, aria-label)
+   * via IBrowserDriver.runFallbackAction without accessing driver internals.
    */
   private async selfHealing(
     primary: () => Promise<void>,
     ref: number,
     primaryType?: string,
     valParam?: string,
-    filePathsParam?: string[]
+    filePathsParam?: string[],
+    targetElement?: ElementRef
   ): Promise<void> {
     try {
       await primary();
       return;
     } catch (primaryErr) {
-      const page = this.driver.getRawPage?.() as unknown;
-      if (page && typeof (page as { locator?: unknown }).locator === 'function') {
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        const elRef = (this.driver as any)['elementRefCache']?.get?.(ref) ?? (this.driver as any)['getElementRef']?.(ref) ?? null;
-        if (elRef) {
-          const selectors = this.buildFallbackSelectors(elRef);
-          for (const selector of selectors) {
-            try {
-              // eslint-disable-next-line @typescript-eslint/no-explicit-any
-              const loc = (page as any).locator(selector).first();
-              await loc.waitFor({ state: 'visible', timeout: 3000 }).catch(() => {});
-              await loc.scrollIntoViewIfNeeded({ timeout: 3000 }).catch(() => {});
-
-              if (primaryType === 'click') {
-                await loc.click({ timeout: 5000 });
-                return;
-              } else if (primaryType === 'fill') {
-                const textToFill = valParam ?? (elRef as { value?: string })?.value ?? '';
-                await loc.fill(textToFill, { timeout: 5000 });
-                return;
-              } else if (primaryType === 'select') {
-                if (valParam) await loc.selectOption(valParam, { timeout: 5000 });
-                return;
-              } else if (primaryType === 'hover') {
-                await loc.hover({ timeout: 5000 });
-                return;
-              } else if (primaryType === 'upload' && filePathsParam) {
-                await loc.setInputFiles(filePathsParam, { timeout: 5000 });
-                return;
-              } else if (primaryType === 'press' && valParam) {
-                await loc.press(valParam, { timeout: 5000 });
-                return;
-              } else if (primaryType === 'check') {
-                await loc.check({ timeout: 5000 });
-                return;
-              } else if (primaryType === 'uncheck') {
-                await loc.uncheck({ timeout: 5000 });
-                return;
-              }
-              await primary();
-              return;
-            } catch {
-              // try next fallback selector
-            }
-          }
+      const elRef = this.driver.getElementRef?.(ref) ?? targetElement;
+      if (elRef) {
+        const selectors = this.buildFallbackSelectors(elRef);
+        if (selectors.length > 0 && this.driver.runFallbackAction) {
+          const recovered = await this.driver.runFallbackAction(selectors, primaryType ?? 'click', {
+            value: valParam,
+            filePaths: filePathsParam,
+          });
+          if (recovered) return;
         }
       }
       throw primaryErr;
