@@ -27,7 +27,7 @@ export class Action {
   readonly type: ActionType;
   readonly targetRef?: number;
   readonly targetDescription?: string;
-  readonly value?: string;
+  value?: string;
   readonly filePaths?: string[];
   status: ActionStatus;
   readonly startedAt: string;
@@ -66,6 +66,10 @@ export class Action {
     });
   }
 
+
+  setValue(value: string): void {
+    this.value = value;
+  }
 
   complete(screenshotPath?: string): void {
     this.status = 'PASSED';

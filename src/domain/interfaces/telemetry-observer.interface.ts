@@ -24,4 +24,5 @@ export interface ITelemetryObserver {
   getNetworkLogs?(limit?: number): NetworkLogEntry[];
   clear(): void;
   detach(): void;
+  createIsolatedInstance?(): ITelemetryObserver;
 }

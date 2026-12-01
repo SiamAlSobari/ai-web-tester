@@ -73,7 +73,10 @@ export class TestReport {
     const failedSteps = actions.filter((a) => a.status === 'FAILED').length;
 
     let status: ReportStatus = 'PASSED';
-    if (failedSteps > 0 || issues.some((i) => i.type === 'PAGE_CRASH' || i.type === 'CONSOLE_ERROR')) {
+    if (
+      failedSteps > 0 ||
+      issues.some((i) => i.type === 'PAGE_CRASH' || i.type === 'CONSOLE_ERROR' || i.type === 'ASSERTION_FAILURE')
+    ) {
       status = 'FAILED';
     } else if (issues.length > 0) {
       status = 'WARNING';
@@ -85,6 +88,15 @@ export class TestReport {
     }
     if (issues.some((i) => i.type === 'NETWORK_FAILURE')) {
       recommendations.push('Periksa endpoint API atau network request yang mengembalikan status HTTP error (4xx/5xx).');
+    }
+    if (issues.some((i) => i.type === 'ASSERTION_FAILURE')) {
+      recommendations.push('Periksa ekspektasi assertion yang gagal (elemen tidak muncul, teks tidak sesuai, atau budget performa terlampaui).');
+    }
+    if (issues.some((i) => i.type === 'SECURITY_WARNING')) {
+      recommendations.push('Periksa konfigurasi keamanan browser seperti header CORS, Content-Security-Policy (CSP), atau sertifikat TLS.');
+    }
+    if (issues.some((i) => i.type === 'SLOW_NETWORK_WARNING')) {
+      recommendations.push('Optimalkan performa endpoint API/dokumen yang merespons lebih dari 2000ms.');
     }
     if (failedSteps > 0) {
       recommendations.push('Periksa elemen UI yang gagal diinteraksikan (kemungkinan selector berubah atau validasi form gagal).');

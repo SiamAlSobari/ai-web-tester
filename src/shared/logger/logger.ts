@@ -6,13 +6,7 @@ let loggerInstance: pino.Logger | null = null;
 
 export function getLogger(level: LogLevel = 'info'): pino.Logger {
   if (!loggerInstance) {
-    loggerInstance = pino({
-      level,
-      transport: {
-        target: 'pino-pretty',
-        options: { colorize: true },
-      },
-    });
+    loggerInstance = pino({ level }, pino.destination({ dest: 2, sync: false }));
   }
   return loggerInstance;
 }

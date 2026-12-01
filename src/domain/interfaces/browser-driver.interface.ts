@@ -99,6 +99,19 @@ export interface IBrowserDriver {
   getElementRef?(ref: number): import('../value-objects/element-ref.vo.js').ElementRef | undefined;
   fillForm?(options?: { formRef?: number; mode?: 'valid' | 'fuzz'; overrides?: Record<string, string> }): Promise<{ filledFields: Record<string, string>; message: string }>;
   captureScreenshotBase64?(fullPage?: boolean): Promise<string>;
+  createIsolatedInstance?(): IBrowserDriver;
+  navigateAndCaptureStatus?(url: string, timeoutMs?: number): Promise<number>;
+  checkAssertionState?(
+    ref: number,
+    kind: 'visible' | 'hidden' | 'enabled' | 'disabled' | 'checked' | 'text' | 'contains' | 'value',
+    timeoutMs?: number
+  ): Promise<{ found: boolean; visible?: boolean; disabled?: boolean; checked?: boolean; text?: string; value?: string }>;
+  runFallbackAction?(
+    selectors: string[],
+    actionType: string,
+    options?: { value?: string; filePaths?: string[]; timeoutMs?: number }
+  ): Promise<boolean>;
+  resolveSelectorRef?(selectorOrAlias: string): Promise<number | undefined>;
 }
 
 
