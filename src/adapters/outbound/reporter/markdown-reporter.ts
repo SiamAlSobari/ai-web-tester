@@ -110,6 +110,8 @@ export class MarkdownReporter implements IReporter {
       const consoleErrors = r.issues.filter((i) => i.type === 'CONSOLE_ERROR' || i.type === 'WARNING');
       const networkErrors = r.issues.filter((i) => i.type === 'NETWORK_FAILURE');
       const crashErrors = r.issues.filter((i) => i.type === 'PAGE_CRASH' || i.type === 'ASSERTION_FAILURE');
+      const securityWarnings = r.issues.filter((i) => i.type === 'SECURITY_WARNING');
+      const slowNetworkWarnings = r.issues.filter((i) => i.type === 'SLOW_NETWORK_WARNING');
 
       const blocks: string[] = [];
 
@@ -131,6 +133,35 @@ export class MarkdownReporter implements IReporter {
           }
           if (details.failureText) {
             card += `- **Keterangan Gagal:** \`${details.failureText}\`\n`;
+          }
+          blocks.push(card);
+        });
+      }
+
+      if (securityWarnings.length > 0) {
+        blocks.push('### 🛡️ Security & Policy Warnings (CORS / CSP / TLS)');
+        securityWarnings.forEach((issue, idx) => {
+          let card = `#### ${idx + 1}. \`[${issue.type}] ${issue.message}\`\n`;
+          card += `- **Lokasi URL:** \`${issue.url}\`\n`;
+          card += `- **Waktu Deteksi:** \`${issue.timestamp}\`\n`;
+          if (issue.stack) {
+            card += `- **Detail / Stack:**\n\`\`\`text\n${issue.stack}\n\`\`\`\n`;
+          }
+          blocks.push(card);
+        });
+      }
+
+      if (slowNetworkWarnings.length > 0) {
+        blocks.push('### 🐢 Slow Network & API Latency Warnings (>2000ms)');
+        slowNetworkWarnings.forEach((issue, idx) => {
+          const details = (issue.details || {}) as Record<string, unknown>;
+          let card = `#### ${idx + 1}. \`${issue.message}\`\n`;
+          card += `- **Lokasi URL:** \`${issue.url}\`\n`;
+          if (details.durationMs !== undefined) {
+            card += `- **Latensi:** \`${details.durationMs}ms\`\n`;
+          }
+          if (details.status !== undefined) {
+            card += `- **HTTP Status:** \`${details.status}\`\n`;
           }
           blocks.push(card);
         });

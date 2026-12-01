@@ -17,9 +17,13 @@ import { ProcessGuard } from '../../../shared/guards/process-guard.js';
 import { A11yAuditor } from '../a11y/a11y-auditor.js';
 import { VisualDiffEngine } from '../visual-diff/visual-diff.js';
 import type { SecurityConfig } from '../../../shared/config/security.js';
+import { scanPageInteractiveElements } from './element-scanner.js';
+import { fillPageForm } from './smart-form-filler.js';
+import { applyCdpNetworkProfile, registerRouteMock, unregisterRouteMock } from './network-controller.js';
 
 export class PlaywrightDriver implements IBrowserDriver {
   private browser: Browser | null = null;
+  private browserName: 'chromium' | 'firefox' | 'webkit' = 'chromium';
   private context: BrowserContext | null = null;
   private page: Page | null = null;
   private cdpSession: CDPSession | null = null;
@@ -29,16 +33,20 @@ export class PlaywrightDriver implements IBrowserDriver {
   private readonly a11yAuditor = new A11yAuditor();
   private readonly visualDiff = new VisualDiffEngine();
 
-
   // In-memory mapping of active refId to Playwright Locator
   private readonly locatorCache: Map<number, Locator> = new Map();
   private readonly elementRefCache: Map<number, ElementRef> = new Map();
+
+  createIsolatedInstance(): IBrowserDriver {
+    return new PlaywrightDriver();
+  }
 
   async launch(options?: LaunchOptions): Promise<void> {
     if (this.browser && this.page) return;
 
     const isHeadless = options?.headless ?? true;
-    const browserType = options?.browser === 'firefox' ? firefox : options?.browser === 'webkit' ? webkit : chromium;
+    this.browserName = options?.browser ?? 'chromium';
+    const browserType = this.browserName === 'firefox' ? firefox : this.browserName === 'webkit' ? webkit : chromium;
     this.browser = await browserType.launch({
       headless: isHeadless,
       slowMo: isHeadless ? 0 : 50,
@@ -94,7 +102,7 @@ export class PlaywrightDriver implements IBrowserDriver {
     if (options?.networkProfile && options.networkProfile !== 'None') {
       const page = await this.context.newPage();
       this.page = page;
-      await this.applyNetworkProfile(options.networkProfile);
+      this.cdpSession = await applyCdpNetworkProfile(page, this.cdpSession, options.networkProfile);
     } else {
       this.page = await this.context.newPage();
     }
@@ -111,7 +119,6 @@ export class PlaywrightDriver implements IBrowserDriver {
       });
     });
 
-
     if (options?.timeoutMs) {
       this.page.setDefaultTimeout(options.timeoutMs);
     }
@@ -122,20 +129,34 @@ export class PlaywrightDriver implements IBrowserDriver {
     });
   }
 
-
   getPage(): Page | null {
     return this.page;
   }
 
   async navigate(url: string, timeoutMs = 30000): Promise<void> {
+    await this.navigateAndCaptureStatus(url, timeoutMs);
+  }
+
+  async navigateAndCaptureStatus(url: string, timeoutMs = 30000): Promise<number> {
     this.ensureReady();
     try {
-      await this.page!.goto(url, {
-        waitUntil: 'load',
-        timeout: timeoutMs,
-      }).catch(async () => {
-        await this.page!.waitForLoadState('domcontentloaded', { timeout: 10000 }).catch(() => {});
-      });
+      let statusCode = 200;
+      const response = await this.page!
+        .goto(url, {
+          waitUntil: 'load',
+          timeout: timeoutMs,
+        })
+        .catch(async (err) => {
+          await this.page!.waitForLoadState('domcontentloaded', { timeout: 10000 }).catch(() => {});
+          if (err instanceof Error && err.message.includes('Timeout')) {
+            return null;
+          }
+          return null;
+        });
+
+      if (response) {
+        statusCode = response.status();
+      }
 
       // Allow network requests and SPA component hydration to settle
       await this.page!.waitForLoadState('networkidle', { timeout: 3000 }).catch(() => {});
@@ -145,6 +166,7 @@ export class PlaywrightDriver implements IBrowserDriver {
 
       this.locatorCache.clear();
       this.elementRefCache.clear();
+      return statusCode;
     } catch (err: unknown) {
       const errorMsg = err instanceof Error ? err.message : String(err);
       if (errorMsg.includes('Timeout')) {
@@ -213,209 +235,9 @@ export class PlaywrightDriver implements IBrowserDriver {
     }
   }
 
-
   async scanInteractiveElements(): Promise<InteractiveScanResult> {
     this.ensureReady();
-    this.locatorCache.clear();
-    this.elementRefCache.clear();
-
-    const page = this.page!;
-    const url = page.url();
-    const title = await page.title();
-
-    // Query interactive elements — pierce shadow DOM + iframe
-    const selectorQuery = [
-      'button', 'input', 'textarea', 'select', 'a[href]',
-      '[role="button"]', '[role="link"]', '[role="checkbox"]', '[role="switch"]', '[role="tab"]', '[role="menuitem"]',
-      '[contenteditable="true"]', '[onclick]', '[data-testid]'
-    ].join(', ');
-    // Include shadow-piercing via evaluate, but locator still handles most; supplement with frame scan
-    const locators = page.locator(selectorQuery);
-    const count = await locators.count();
-    // Also scan frames
-    const frameLocators: Locator[] = [];
-    for (const frame of page.frames()) {
-      if (frame === page.mainFrame()) continue;
-      try {
-        const fLoc = frame.locator(selectorQuery);
-        const fCount = await fLoc.count().catch(() => 0);
-        for (let j = 0; j < Math.min(fCount, 20); j++) frameLocators.push(fLoc.nth(j));
-      } catch {}
-    }
-
-    let refId = 1;
-    for (let i = 0; i < count; i++) {
-      const loc = locators.nth(i);
-      try {
-        const isVisible = await loc.isVisible({ timeout: 500 }).catch(() => false);
-        if (!isVisible) continue;
-
-        const info = await loc.evaluate((el) => {
-          const htmlEl = el as HTMLElement;
-          const inputEl = el as HTMLInputElement;
-          const selectEl = el as HTMLSelectElement;
-
-          const role = el.getAttribute('role') || el.tagName.toLowerCase();
-          const svgTitle = el.querySelector('svg title')?.textContent?.trim() || el.querySelector('svg')?.getAttribute('aria-label') || '';
-          const tooltip = el.getAttribute('title') || el.getAttribute('data-tooltip') || el.getAttribute('aria-description') || '';
-          
-          let name =
-            el.getAttribute('aria-label') ||
-            htmlEl.innerText?.trim() ||
-            svgTitle ||
-            tooltip ||
-            el.getAttribute('placeholder') ||
-            el.getAttribute('name') ||
-            el.getAttribute('id') ||
-            '';
-
-          // Options for select element
-          let options: string[] | undefined;
-          if (el.tagName.toLowerCase() === 'select' && selectEl.options) {
-            options = Array.from(selectEl.options).map((o) => (o.text || o.value).trim()).filter(Boolean);
-          }
-
-          // Check if currently inside visible viewport
-          const rect = el.getBoundingClientRect();
-          const vHeight = window.innerHeight || document.documentElement.clientHeight || 720;
-          const inViewport = rect.top < vHeight && rect.bottom > 0;
-
-          return {
-            tag: el.tagName.toLowerCase(),
-            role,
-            name: name.substring(0, 80),
-            type: inputEl.type || undefined,
-            placeholder: el.getAttribute('placeholder') || undefined,
-            value: inputEl.value !== undefined && inputEl.type !== 'password' ? inputEl.value.substring(0, 50) : undefined,
-            disabled: htmlEl.hasAttribute('disabled') || el.getAttribute('aria-disabled') === 'true',
-            required: htmlEl.hasAttribute('required') || el.getAttribute('aria-required') === 'true',
-            checked: inputEl.checked !== undefined ? inputEl.checked : undefined,
-            inViewport,
-            options,
-            testId: el.getAttribute('data-testid') || el.getAttribute('data-test') || el.getAttribute('data-cy') || undefined,
-            id: el.id || undefined,
-            nameAttr: el.getAttribute('name') || undefined,
-            tooltip: tooltip || undefined,
-          };
-        }).catch(() => null);
-
-        if (!info) continue;
-
-        const elementRef = new ElementRef({
-          ref: refId,
-          role: info.role,
-          name: info.name,
-          tag: info.tag,
-          type: info.type,
-          placeholder: info.placeholder,
-          value: info.value,
-          disabled: info.disabled,
-          required: info.required,
-          checked: info.checked,
-          inViewport: info.inViewport,
-          options: info.options,
-          testId: info.testId,
-          id: info.id,
-          nameAttr: info.nameAttr,
-          tooltip: info.tooltip,
-        });
-
-        this.locatorCache.set(refId, loc);
-        this.elementRefCache.set(refId, elementRef);
-        refId++;
-      } catch {
-        // Skip stale elements during scan
-      }
-    }
-    // Process frame locators
-    for (const floc of frameLocators) {
-      try {
-        const isVisible = await floc.isVisible({ timeout: 300 }).catch(() => false);
-        if (!isVisible) continue;
-        const info = await floc.evaluate((el) => {
-          const htmlEl = el as HTMLElement;
-          const inputEl = el as HTMLInputElement;
-          const selectEl = el as HTMLSelectElement;
-          const svgTitle = el.querySelector('svg title')?.textContent?.trim() || el.querySelector('svg')?.getAttribute('aria-label') || '';
-          const tooltip = el.getAttribute('title') || el.getAttribute('data-tooltip') || '';
-          const name = (el.getAttribute('aria-label') || htmlEl.innerText?.trim() || svgTitle || tooltip || el.getAttribute('placeholder') || '').substring(0, 80);
-          let options: string[] | undefined;
-          if (el.tagName.toLowerCase() === 'select' && selectEl.options) {
-            options = Array.from(selectEl.options).map((o) => (o.text || o.value).trim()).filter(Boolean);
-          }
-          const rect = el.getBoundingClientRect();
-          const inViewport = rect.top < (window.innerHeight || 720) && rect.bottom > 0;
-          return {
-            tag: el.tagName.toLowerCase(),
-            role: el.getAttribute('role') || el.tagName.toLowerCase(),
-            name,
-            type: inputEl.type || undefined,
-            placeholder: el.getAttribute('placeholder') || undefined,
-            disabled: htmlEl.hasAttribute('disabled'),
-            required: htmlEl.hasAttribute('required'),
-            checked: inputEl.checked,
-            inViewport,
-            options,
-            testId: el.getAttribute('data-testid') || el.getAttribute('data-test') || el.getAttribute('data-cy') || undefined,
-            id: el.id || undefined,
-            nameAttr: el.getAttribute('name') || undefined,
-            tooltip: tooltip || undefined,
-          };
-        }).catch(() => null);
-        if (!info) continue;
-        const elementRef = new ElementRef({
-          ref: refId,
-          role: info.role,
-          name: info.name,
-          tag: info.tag,
-          type: info.type,
-          placeholder: info.placeholder,
-          disabled: info.disabled,
-          required: info.required,
-          checked: info.checked,
-          inViewport: info.inViewport,
-          options: info.options,
-          testId: info.testId,
-          id: info.id,
-          nameAttr: info.nameAttr,
-          tooltip: info.tooltip,
-        });
-        this.locatorCache.set(refId, floc);
-        this.elementRefCache.set(refId, elementRef);
-        refId++;
-      } catch {}
-    }
-
-    const ariaSummary = Array.from(this.elementRefCache.values())
-      .map((el) => el.toPromptString())
-      .join('\n');
-
-    const scrollInfo = await page
-      .evaluate(() => {
-        const scrollY = window.scrollY || window.pageYOffset || 0;
-        const scrollHeight = document.documentElement.scrollHeight || document.body.scrollHeight || 0;
-        const clientHeight = window.innerHeight || document.documentElement.clientHeight || 0;
-        const maxScroll = Math.max(0, scrollHeight - clientHeight);
-        const canScrollDown = scrollY < maxScroll - 10;
-        const scrollPercentage = maxScroll > 0 ? Math.round((scrollY / maxScroll) * 100) : 100;
-
-        return {
-          scrollY: Math.round(scrollY),
-          scrollHeight: Math.round(scrollHeight),
-          clientHeight: Math.round(clientHeight),
-          canScrollDown,
-          scrollPercentage,
-        };
-      })
-      .catch(() => undefined);
-
-    return {
-      url,
-      title,
-      ariaTreeSummary: ariaSummary,
-      elements: new Map(this.elementRefCache),
-      scrollInfo,
-    };
+    return scanPageInteractiveElements(this.page!, this.locatorCache, this.elementRefCache);
   }
 
   async click(ref: number, timeoutMs = 10000): Promise<void> {
@@ -477,6 +299,12 @@ export class PlaywrightDriver implements IBrowserDriver {
 
       if (typeof directionOrPixels === 'number') {
         await this.page!.evaluate((y) => window.scrollBy(0, y), directionOrPixels);
+        return;
+      }
+
+      if (typeof directionOrPixels === 'string' && /^-?\d+(\.\d+)?$/.test(directionOrPixels.trim())) {
+        const px = Number(directionOrPixels.trim());
+        await this.page!.evaluate((y) => window.scrollBy(0, y), px);
         return;
       }
 
@@ -542,9 +370,43 @@ export class PlaywrightDriver implements IBrowserDriver {
     this.ensureReady();
     try {
       const raw = await fs.readFile(filepath, 'utf-8');
-      const data = JSON.parse(raw);
+      const data = JSON.parse(raw) as {
+        cookies?: Parameters<BrowserContext['addCookies']>[0];
+        origins?: Array<{ origin: string; localStorage?: Array<{ name: string; value: string }> }>;
+      };
+
       if (data.cookies && Array.isArray(data.cookies)) {
         await this.context!.addCookies(data.cookies);
+      }
+
+      if (data.origins && Array.isArray(data.origins) && data.origins.length > 0) {
+        const origins = data.origins;
+        await this.context!.addInitScript((entries) => {
+          for (const entry of entries) {
+            if (window.location.origin === entry.origin && Array.isArray(entry.localStorage)) {
+              for (const item of entry.localStorage) {
+                window.localStorage.setItem(item.name, item.value);
+              }
+            }
+          }
+        }, origins);
+
+        const currentUrl = this.page!.url();
+        if (currentUrl && currentUrl !== 'about:blank') {
+          try {
+            const currentOrigin = new URL(currentUrl).origin;
+            const matching = origins.find((o) => o.origin === currentOrigin);
+            if (matching?.localStorage) {
+              await this.page!.evaluate((items) => {
+                for (const item of items) {
+                  window.localStorage.setItem(item.name, item.value);
+                }
+              }, matching.localStorage);
+            }
+          } catch {
+            // ignore non-origin URLs
+          }
+        }
       }
     } catch (err: unknown) {
       throw new ActionExecutionError('loadStorageState', err instanceof Error ? err.message : String(err), { filepath });
@@ -580,8 +442,6 @@ export class PlaywrightDriver implements IBrowserDriver {
     await this.page.bringToFront().catch(() => {});
   }
 
-
-
   async stopTracing(tracePath: string): Promise<void> {
     if (this.context && this.tracingActive) {
       await fs.mkdir(path.dirname(tracePath), { recursive: true });
@@ -612,33 +472,16 @@ export class PlaywrightDriver implements IBrowserDriver {
 
   async routeMock(options: MockRouteOptions): Promise<void> {
     this.ensureReady();
-    const status = options.status ?? 200;
-    const contentType = options.contentType ?? (typeof options.body === 'object' ? 'application/json' : 'text/plain');
-    const body = typeof options.body === 'object' ? JSON.stringify(options.body) : (options.body ?? '');
-    const methodFilter = options.method?.toUpperCase();
-
-    await this.page!.route(options.urlPattern, async (route) => {
-      const req = route.request();
-      if (methodFilter && req.method().toUpperCase() !== methodFilter) {
-        await route.fallback();
-        return;
-      }
-      await route.fulfill({ status, contentType, body });
-    });
+    await registerRouteMock(this.page!, options);
   }
 
   async routeUnmock(urlPattern?: string): Promise<void> {
     this.ensureReady();
-    if (urlPattern) {
-      await this.page!.unroute(urlPattern);
-    } else {
-      await this.page!.unrouteAll();
-    }
+    await unregisterRouteMock(this.page!, urlPattern);
   }
 
   async auditA11y(): Promise<A11yAuditResult> {
     this.ensureReady();
-    // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
     return this.a11yAuditor.audit(this.page!);
   }
 
@@ -662,100 +505,9 @@ export class PlaywrightDriver implements IBrowserDriver {
     });
   }
 
-  /**
-   * Smart Form Auto-Filler & Fuzzing engine.
-   * Analyzes form fields, detects semantics (email, phone, name, password, date),
-   * and auto-fills values accordingly.
-   */
   async fillForm(options?: { formRef?: number; mode?: 'valid' | 'fuzz'; overrides?: Record<string, string> }): Promise<{ filledFields: Record<string, string>; message: string }> {
     this.ensureReady();
-    const mode = options?.mode ?? 'valid';
-    const overrides = options?.overrides ?? {};
-    const filled: Record<string, string> = {};
-
-    const page = this.page!;
-    const inputs = page.locator('form input, form textarea, form select, input:not([type="hidden"]), textarea, select');
-    const count = await inputs.count();
-
-    for (let i = 0; i < count; i++) {
-      const field = inputs.nth(i);
-      try {
-        const isVis = await field.isVisible({ timeout: 200 }).catch(() => false);
-        if (!isVis) continue;
-
-        const info = await field.evaluate((el) => {
-          const input = el as HTMLInputElement;
-          const select = el as HTMLSelectElement;
-          return {
-            tag: el.tagName.toLowerCase(),
-            type: (input.type || 'text').toLowerCase(),
-            name: input.name || input.id || input.getAttribute('placeholder') || '',
-            disabled: input.disabled || input.readOnly,
-            options: select.options ? Array.from(select.options).map((o) => o.value || o.text) : [],
-          };
-        }).catch(() => null);
-
-        if (!info || info.disabled) continue;
-        if (info.type === 'submit' || info.type === 'button' || info.type === 'image' || info.type === 'reset') continue;
-
-        const key = info.name || `field_${i + 1}`;
-        let valueToFill = overrides[key] ?? '';
-
-        if (!valueToFill) {
-          const lower = key.toLowerCase();
-          if (info.type === 'checkbox') {
-            const shouldCheck = mode === 'valid';
-            if (shouldCheck) await field.check({ timeout: 1000 }).catch(() => {});
-            else await field.uncheck({ timeout: 1000 }).catch(() => {});
-            filled[key] = shouldCheck ? 'checked' : 'unchecked';
-            continue;
-          }
-
-          if (info.tag === 'select') {
-            const firstOpt = info.options.find((o) => o && o !== '') || info.options[0];
-            if (firstOpt) {
-              await field.selectOption(firstOpt, { timeout: 1000 }).catch(() => {});
-              filled[key] = firstOpt;
-            }
-            continue;
-          }
-
-          if (info.type === 'email' || lower.includes('email')) {
-            valueToFill = mode === 'fuzz' ? '<script>alert("xss")</script>' : `test.${Date.now().toString(36)}@example.com`;
-          } else if (info.type === 'password' || lower.includes('pass')) {
-            valueToFill = mode === 'fuzz' ? '' : 'P@ssw0rd123!Secure';
-          } else if (info.type === 'tel' || lower.includes('phone') || lower.includes('mobile')) {
-            valueToFill = mode === 'fuzz' ? 'not-a-phone-number-00000000000000000000' : '+12025550199';
-          } else if (info.type === 'number' || lower.includes('age') || lower.includes('qty') || lower.includes('amount')) {
-            valueToFill = mode === 'fuzz' ? '-999999' : '42';
-          } else if (info.type === 'date' || lower.includes('date') || lower.includes('dob') || lower.includes('birth')) {
-            valueToFill = mode === 'fuzz' ? '9999-99-99' : '2000-01-15';
-          } else if (lower.includes('name') || lower.includes('user') || lower.includes('author')) {
-            valueToFill = mode === 'fuzz' ? 'A'.repeat(300) : 'Jane Doe QA Tester';
-          } else if (lower.includes('search') || lower.includes('query') || lower.includes('q')) {
-            valueToFill = mode === 'fuzz' ? "' OR '1'='1' --" : 'Test Query Automation';
-          } else if (lower.includes('url') || lower.includes('website') || lower.includes('link')) {
-            valueToFill = mode === 'fuzz' ? 'javascript:void(0)' : 'https://example.com';
-          } else if (info.tag === 'textarea' || lower.includes('message') || lower.includes('comment') || lower.includes('bio') || lower.includes('desc')) {
-            valueToFill = mode === 'fuzz' ? '<h1>fuzz_injection</h1>'.repeat(10) : 'This is an automated test message for form validation verification.';
-          } else {
-            valueToFill = mode === 'fuzz' ? '<img src=x onerror=alert(1)>' : 'Automated QA Value';
-          }
-        }
-
-        await field.fill(valueToFill, { timeout: 2000 }).catch(async () => {
-          await field.click({ timeout: 1000 }).catch(() => {});
-          await page.keyboard.type(valueToFill).catch(() => {});
-        });
-        filled[key] = valueToFill;
-      } catch {
-        // Continue filling next field
-      }
-    }
-
-    const fieldCount = Object.keys(filled).length;
-    const msg = `Auto-filled ${fieldCount} form fields in [${mode.toUpperCase()}] mode.`;
-    return { filledFields: filled, message: msg };
+    return fillPageForm(this.page!, this.locatorCache, options);
   }
 
   async compareScreenshot(currentPath: string, baselinePath: string, threshold?: number): Promise<{ hasDiff: boolean; diffPercentage: number; message: string }> {
@@ -764,18 +516,27 @@ export class PlaywrightDriver implements IBrowserDriver {
   }
 
   async healthCheck(): Promise<{ alive: boolean; browser: string; version: string; pages: number; artifactsSizeKb: number }> {
-    let artifactsSizeKb = 0;
-    try {
-      const artifactsDir = path.resolve(process.cwd(), 'artifacts');
-      const files = await fs.readdir(artifactsDir, { recursive: true }).catch(() => []);
-      artifactsSizeKb = (files as string[]).length;
-    } catch {}
+    let totalBytes = 0;
+    const sumDir = async (dir: string): Promise<void> => {
+      const entries = await fs.readdir(dir, { withFileTypes: true }).catch(() => []);
+      for (const entry of entries) {
+        const full = path.join(dir, entry.name);
+        if (entry.isDirectory()) {
+          await sumDir(full);
+        } else {
+          const st = await fs.stat(full).catch(() => null);
+          if (st) totalBytes += st.size;
+        }
+      }
+    };
+    await sumDir(path.resolve(process.cwd(), 'artifacts')).catch(() => {});
+
     return {
       alive: this.isAlive(),
-      browser: this.browser ? 'chromium' : 'none',
+      browser: this.browser ? this.browserName : 'none',
       version: this.browser?.version() ?? 'unknown',
       pages: this.context?.pages().length ?? 0,
-      artifactsSizeKb,
+      artifactsSizeKb: Math.round(totalBytes / 1024),
     };
   }
 
@@ -791,10 +552,14 @@ export class PlaywrightDriver implements IBrowserDriver {
   async extractValue(ref: number, attribute: 'text' | 'value' | 'html' | 'href' = 'text'): Promise<string> {
     const loc = this.getLocator(ref);
     switch (attribute) {
-      case 'value': return (await loc.inputValue().catch(() => '')) ?? '';
-      case 'html': return (await loc.innerHTML().catch(() => '')) ?? '';
-      case 'href': return (await loc.getAttribute('href').catch(() => '')) ?? '';
-      default: return (await loc.innerText().catch(() => ''))?.trim() ?? '';
+      case 'value':
+        return (await loc.inputValue().catch(() => '')) ?? '';
+      case 'html':
+        return (await loc.innerHTML().catch(() => '')) ?? '';
+      case 'href':
+        return (await loc.getAttribute('href').catch(() => '')) ?? '';
+      default:
+        return (await loc.innerText().catch(() => ''))?.trim() ?? '';
     }
   }
 
@@ -809,6 +574,168 @@ export class PlaywrightDriver implements IBrowserDriver {
     return { status: res.status(), body };
   }
 
+  async checkAssertionState(
+    ref: number,
+    kind: 'visible' | 'hidden' | 'enabled' | 'disabled' | 'checked' | 'text' | 'contains' | 'value',
+    timeoutMs = 10000
+  ): Promise<{ found: boolean; visible?: boolean; disabled?: boolean; checked?: boolean; text?: string; value?: string }> {
+    const loc = this.locatorCache.get(ref);
+    if (!loc) return { found: false };
+
+    const elRef = this.elementRefCache.get(ref);
+    switch (kind) {
+      case 'visible':
+      case 'hidden': {
+        const visible = await loc.isVisible({ timeout: timeoutMs }).catch(() => false);
+        return { found: true, visible };
+      }
+      case 'enabled':
+      case 'disabled': {
+        const disabled = await loc.isDisabled({ timeout: timeoutMs }).catch(() => elRef?.disabled ?? false);
+        return { found: true, disabled };
+      }
+      case 'checked': {
+        const checked = await loc.isChecked({ timeout: timeoutMs }).catch(() => elRef?.checked ?? false);
+        return { found: true, checked };
+      }
+      case 'text':
+      case 'contains': {
+        const text = ((await loc.innerText({ timeout: timeoutMs })) ?? '').trim();
+        return { found: true, text };
+      }
+      case 'value': {
+        const value = (await loc.inputValue({ timeout: timeoutMs })) ?? '';
+        return { found: true, value };
+      }
+      default:
+        return { found: true };
+    }
+  }
+
+  async runFallbackAction(
+    selectors: string[],
+    actionType: string,
+    options?: { value?: string; filePaths?: string[]; timeoutMs?: number }
+  ): Promise<boolean> {
+    if (!this.page || this.page.isClosed()) return false;
+    const timeout = options?.timeoutMs ?? 5000;
+
+    for (const selector of selectors) {
+      try {
+        const loc = this.page.locator(selector).first();
+        await loc.waitFor({ state: 'visible', timeout: 3000 }).catch(() => {});
+        await loc.scrollIntoViewIfNeeded({ timeout: 3000 }).catch(() => {});
+
+        if (actionType === 'click') {
+          await loc.click({ timeout });
+          return true;
+        }
+        if (actionType === 'fill') {
+          await loc.fill(options?.value ?? '', { timeout });
+          return true;
+        }
+        if (actionType === 'select') {
+          if (options?.value !== undefined) {
+            await loc.selectOption(options.value, { timeout });
+            return true;
+          }
+          continue;
+        }
+        if (actionType === 'hover') {
+          await loc.hover({ timeout });
+          return true;
+        }
+        if (actionType === 'upload' && options?.filePaths) {
+          await loc.setInputFiles(options.filePaths, { timeout });
+          return true;
+        }
+        if (actionType === 'press' && options?.value) {
+          await loc.press(options.value, { timeout });
+          return true;
+        }
+        if (actionType === 'check') {
+          await loc.check({ timeout });
+          return true;
+        }
+        if (actionType === 'uncheck') {
+          await loc.uncheck({ timeout });
+          return true;
+        }
+      } catch {
+        // try next fallback selector
+      }
+    }
+    return false;
+  }
+
+  async resolveSelectorRef(selectorOrAlias: string): Promise<number | undefined> {
+    const trimmed = selectorOrAlias.trim();
+    if (!trimmed) return undefined;
+    if (/^\d+$/.test(trimmed)) {
+      return Number(trimmed);
+    }
+
+    // 1. Check cached interactive elements by testId, id, nameAttr, role:name, or name
+    const cleanId = trimmed.startsWith('#') ? trimmed.slice(1) : undefined;
+    for (const [refId, el] of this.elementRefCache.entries()) {
+      if (el.testId && (trimmed === el.testId || trimmed === `[data-testid="${el.testId}"]` || trimmed === `[data-testid=${el.testId}]`)) {
+        return refId;
+      }
+      if (cleanId && el.id === cleanId) {
+        return refId;
+      }
+      if (el.nameAttr && (trimmed === `[name="${el.nameAttr}"]` || trimmed === `[name=${el.nameAttr}]`)) {
+        return refId;
+      }
+      if (trimmed.includes(':')) {
+        const colonIdx = trimmed.indexOf(':');
+        const rolePart = trimmed.slice(0, colonIdx).trim().toLowerCase();
+        const namePart = trimmed.slice(colonIdx + 1).trim().toLowerCase();
+        if (el.role.toLowerCase() === rolePart && el.name.toLowerCase() === namePart) {
+          return refId;
+        }
+      }
+      if (el.name && el.name.toLowerCase() === trimmed.toLowerCase()) {
+        return refId;
+      }
+    }
+
+    // 2. Fallback: evaluate arbitrary Playwright selector on page (works for non-interactive targets like div#result)
+    if (this.page && !this.page.isClosed()) {
+      try {
+        const loc = this.page.locator(trimmed).first();
+        const count = await loc.count().catch(() => 0);
+        if (count > 0) {
+          let maxRef = 0;
+          for (const k of this.locatorCache.keys()) {
+            if (k > maxRef) maxRef = k;
+          }
+          const newRef = maxRef + 1;
+          const tag = await loc.evaluate((el) => el.tagName.toLowerCase()).catch(() => 'element');
+          const role = await loc.evaluate((el) => el.getAttribute('role') || el.tagName.toLowerCase()).catch(() => tag);
+          const text = ((await loc.innerText().catch(() => '')) ?? '').trim().slice(0, 80);
+
+          this.locatorCache.set(newRef, loc);
+          this.elementRefCache.set(
+            newRef,
+            new ElementRef({
+              ref: newRef,
+              role,
+              name: text || trimmed,
+              tag,
+              selector: trimmed,
+            })
+          );
+          return newRef;
+        }
+      } catch {
+        // invalid selector syntax
+      }
+    }
+
+    return undefined;
+  }
+
   isTracingActive(): boolean {
     return this.tracingActive;
   }
@@ -817,47 +744,13 @@ export class PlaywrightDriver implements IBrowserDriver {
     await this.stopTracing(tracePath);
   }
 
-  private async applyNetworkProfile(profile: 'Fast 3G' | 'Slow 3G' | 'Offline'): Promise<void> {
-    if (!this.page) return;
-    try {
-      if (this.cdpSession) {
-        await this.cdpSession.detach().catch(() => {});
-        this.cdpSession = null;
-      }
-      this.cdpSession = await this.page.context().newCDPSession(this.page);
-      if (profile === 'Offline') {
-        await this.cdpSession.send('Network.emulateNetworkConditions', {
-          offline: true,
-          latency: 0,
-          downloadThroughput: 0,
-          uploadThroughput: 0,
-        });
-      } else if (profile === 'Slow 3G') {
-        await this.cdpSession.send('Network.emulateNetworkConditions', {
-          offline: false,
-          latency: 400,
-          downloadThroughput: (500 * 1024) / 8,
-          uploadThroughput: (500 * 1024) / 8,
-        });
-      } else if (profile === 'Fast 3G') {
-        await this.cdpSession.send('Network.emulateNetworkConditions', {
-          offline: false,
-          latency: 150,
-          downloadThroughput: (1.6 * 1024 * 1024) / 8,
-          uploadThroughput: (750 * 1024) / 8,
-        });
-      }
-    } catch {
-      // Ignore if CDP not supported
-    }
-  }
-
   async captureScreenshot(filepath: string, fullPage = false): Promise<string> {
     this.ensureReady();
-    // Path traversal guard — only allow inside artifacts or test-reports
+    // Path traversal guard — only allow inside workspace root
     const allowedRoot = path.resolve(process.cwd());
     const resolved = path.resolve(filepath);
-    if (!resolved.startsWith(allowedRoot)) {
+    const rel = path.relative(allowedRoot, resolved);
+    if (rel.startsWith('..') || path.isAbsolute(rel)) {
       throw new ActionExecutionError('screenshot', `Path traversal blocked: ${filepath}`, { filepath });
     }
     try {
@@ -876,8 +769,7 @@ export class PlaywrightDriver implements IBrowserDriver {
   }
 
   setSecurityConfig(_config?: SecurityConfig): void {
-    // PlaywrightDriver may optionally enforce host whitelist via launch navigation guard.
-    // Currently enforced at SessionManager level; kept for interface symmetry.
+    // Enforced at SessionManager / SitemapCrawler level; kept for interface symmetry.
   }
 
   getUrl(): string {
@@ -915,7 +807,6 @@ export class PlaywrightDriver implements IBrowserDriver {
       this.browser = null;
     }
   }
-
 
   isAlive(): boolean {
     return this.browser !== null && this.page !== null && !this.page.isClosed();

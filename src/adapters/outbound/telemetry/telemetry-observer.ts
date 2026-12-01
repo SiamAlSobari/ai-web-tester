@@ -222,4 +222,8 @@ export class PlaywrightTelemetryObserver implements ITelemetryObserver {
       this.attachedPage = null;
     }
   }
+
+  createIsolatedInstance(): ITelemetryObserver {
+    return new PlaywrightTelemetryObserver();
+  }
 }
